@@ -5,21 +5,59 @@
 const notify = require('./sendNotify');
 
 const $ = new Env('京东商品库存监控');
+const machineArg = process.argv[2] || '[op]';
+console.log(`machineArg: ${machineArg}`);
+const machine = machineArg;
 // 更换商品时，只需修改这里的移动端详情页链接。
 const PRODUCT_URL = 'https://item.m.jd.com/product/10237118737108.html';
-const USER_AGENT = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+const USER_AGENTS = [
+  // Android
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+  'Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36',
+  'Mozilla/5.0 (Linux; Android 12; Mi 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Mobile Safari/537.36',
+  'Mozilla/5.0 (Linux; Android 14; V2241A) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36',
+  'Mozilla/5.0 (Linux; Android 11; LE2123) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Mobile Safari/537.36',
+  'Mozilla/5.0 (Linux; Android 13; 2304FPN6DC) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+  'Mozilla/5.0 (Linux; Android 12; CPH2305) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Mobile Safari/537.36',
+  'Mozilla/5.0 (Linux; Android 10; JNY-AL10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
+  // iOS
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1',
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 16_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1',
+];
 const TERMS = ['暂无库存', '暂无存货'];
+const RISK = '京东验证';
 const INSTOCK_MSG = '点石制笔-【专供款-网纹猫鲨】有货了!';
-const REQUEST_ERROR_MSG = '商品页面访问异常,请检查!'
+const REQUEST_ERROR_MSG = '商品页面访问异常,请检查!';
+const RISK_MSG = '访问频繁,触发风控了';
 
 async function onInStock({ url }) {
+  const now = new Date();
+  const time = [now.getHours(), now.getMinutes(), now.getSeconds()]
+    .map((n) => String(n).padStart(2, '0'))
+    .join(':');
+
   // 在这里接入到货通知，可以 await 你的通知接口。
-  await notify.sendNotify(`${$.name}`, INSTOCK_MSG);
+  await notify.sendNotify(`${$.name}`, `${time} ${machine + INSTOCK_MSG}`);
 }
 
 async function onRequestError({ url, message, status }) {
+	const now = new Date();
+    const time = [now.getHours(), now.getMinutes(), now.getSeconds()]
+    .map((n) => String(n).padStart(2, '0'))
+    .join(':');
+	
   // 在这里接入请求异常通知；没有收到响应时，状态码为 undefined。
-  await notify.sendNotify(`${$.name}`, REQUEST_ERROR_MSG);
+  await notify.sendNotify(`${$.name}`, `${time} ${machine + REQUEST_ERROR_MSG}`);
+}
+
+async function onRisk({ url }) {
+	const now = new Date();
+    const time = [now.getHours(), now.getMinutes(), now.getSeconds()]
+    .map((n) => String(n).padStart(2, '0'))
+    .join(':');
+	
+  // 在这里接入风控通知，可以 await 你的通知接口。
+  await notify.sendNotify(`${$.name}`, `${time} ${machine + RISK_MSG}`);
 }
 
 // 通知失败只记日志，不改变检查结果，也不触发第二次通知。
@@ -44,15 +82,19 @@ async function notify1(handler, details, log) {
   
 async function checkPage({
   fetchImpl = fetch, log = console.log,
-  onInStock: stockHook = onInStock, onRequestError: errorHook = onRequestError,
+  onInStock: stockHook = onInStock, 
+  onRequestError: errorHook = onRequestError,
+  onRisk: riskHook = onRisk,
 } = {}) {
   let status;
   try {
     const url = new URL(PRODUCT_URL);
+    const userAgent = USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
+    log(`本次使用 User-Agent：${userAgent}`);
     // 每次请求使用新的时间戳，尽量避免读到缓存页面。
     url.searchParams.set('_t', String(Date.now()));
     const response = await fetchImpl(url, {
-      headers: { 'User-Agent': USER_AGENT, 'Cache-Control': 'no-cache' },
+      headers: { 'User-Agent': userAgent, 'Cache-Control': 'no-cache' },
       signal: AbortSignal.timeout(15_000),
     });
 
@@ -74,6 +116,16 @@ async function checkPage({
       decoder = new TextDecoder();
     }
     const html = decoder.decode(body);
+    console.log('=====页面HTML=====');
+    console.log(html);
+    console.log('=====页面HTML=====');
+
+    if (html.includes(RISK)) {
+      log('触发风控');
+      await notify1(riskHook, { url: PRODUCT_URL }, log);
+      return 0;
+    }
+
     const matches = TERMS.map((term) => html.includes(term));
     TERMS.forEach((term, index) => log(`${term}：${matches[index] ? '找到' : '未找到'}`));
     // 任一缺货文案命中就不通知；两条都没命中才按规则判定有货。
@@ -81,6 +133,7 @@ async function checkPage({
       log('判定有货');
       await notify1(stockHook, { url: PRODUCT_URL }, log);
     }
+
     return 0;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
